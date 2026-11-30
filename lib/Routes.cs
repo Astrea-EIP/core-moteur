@@ -121,11 +121,11 @@ namespace AstreaEngine
             if (user == null)
             {
                 jsonBody["profile"] = "foot";
-                jsonBody["ch.disable"] = "false";
+                jsonBody["ch.disable"] = false;
             }
             else
             {
-                jsonBody["ch.disable"] = "true";
+                jsonBody["ch.disable"] = true;
                 buildCustomModel(jsonBody, user);
             }
 
