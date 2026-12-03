@@ -1,21 +1,26 @@
-# Stage 1: Build the JAR from source
-FROM eclipse-temurin:17-jdk-jammy AS builder
+ARG GH_VERSION=10.2
+
+# Stage 1: Download the pre-built GraphHopper web JAR from Maven Central
+FROM eclipse-temurin:17-jre-jammy AS downloader
+ARG GH_VERSION
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends git maven && \
+    apt-get install -y --no-install-recommends curl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
-
-RUN git clone --depth 1 --branch 10.2 https://github.com/graphhopper/graphhopper.git .
-
-RUN mvn clean package -DskipTests -Pskip-format
+RUN curl -fSL --retry 5 --retry-all-errors \
+        "https://repo1.maven.org/maven2/com/graphhopper/graphhopper-web/${GH_VERSION}/graphhopper-web-${GH_VERSION}.jar" \
+        -o /tmp/graphhopper-web.jar && \
+    curl -fSL --retry 5 --retry-all-errors \
+        "https://repo1.maven.org/maven2/com/graphhopper/graphhopper-web/${GH_VERSION}/graphhopper-web-${GH_VERSION}.jar.sha1" \
+        -o /tmp/graphhopper-web.jar.sha1 && \
+    echo "$(awk '{print $1}' /tmp/graphhopper-web.jar.sha1)  /tmp/graphhopper-web.jar" | sha1sum -c -
 
 # Stage 2: Engine image (JAR + config + custom models, without the graph).
 # This is the default target: `docker build graphhopper` and the compose files use it.
 # The published image adds the pre-built graph on top (see Dockerfile.graph).
 FROM eclipse-temurin:17-jre-jammy
-COPY --from=builder /app/web/target/graphhopper-web-*.jar /graphhopper-web.jar
+COPY --from=downloader /tmp/graphhopper-web.jar /graphhopper-web.jar
 COPY config.yml /config.yml
 COPY custom_models/ /data/custom_models/
 
