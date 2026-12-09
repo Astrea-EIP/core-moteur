@@ -4,6 +4,8 @@ on:
   workflow_run:
     workflows: ["Auto Tag"]
     types: [completed]
+  # A manual run always rebuilds the image (engine, OSM extract and graph):
+  # use it on a tag to refresh the map without changing graphhopper/.
   workflow_dispatch:
 
 permissions:
@@ -47,6 +49,36 @@ jobs:
           echo "version=${TAG}" >> "$GITHUB_OUTPUT"
           echo "graphhopper_version=${GH_VERSION}" >> "$GITHUB_OUTPUT"
 
+      # One deployed version = one published image (deploy-orchestration
+      # renders GRAPHHOPPER_VERSION from the core-moteur version). When a tag
+      # does not touch graphhopper/ (nor this workflow), the image of the
+      # previous tag is re-tagged instead of rebuilt (~29 min saved): same
+      # digest, new version tag. Manual runs and the first tag always rebuild.
+      - name: Decide between rebuild and re-tag
+        if: steps.meta.outputs.skip != 'true'
+        id: mode
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.version }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          PREV=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          MODE=build
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "Manual run: full rebuild."
+          elif [ -z "$PREV" ]; then
+            echo "No previous tag: full rebuild."
+          elif [ -n "$(git diff --name-only "$PREV" "$TAG" -- graphhopper/ .github/workflows/publish-image.yml)" ]; then
+            echo "graphhopper/ or this workflow changed since ${PREV}: full rebuild."
+            git diff --name-only "$PREV" "$TAG" -- graphhopper/ .github/workflows/publish-image.yml
+          else
+            echo "No change in graphhopper/ since ${PREV}: re-tag ${IMAGE}:${PREV} as ${TAG}."
+            MODE=retag
+          fi
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "previous=${PREV}" >> "$GITHUB_OUTPUT"
+
       - name: Log in to GHCR
         if: steps.meta.outputs.skip != 'true'
         uses: docker/login-action@v4
@@ -55,12 +87,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Re-tag the previous image
+        if: steps.meta.outputs.skip != 'true' && steps.mode.outputs.mode == 'retag'
+        id: retag
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.version }}
+          PREV: ${{ steps.mode.outputs.previous }}
+        run: |
+          set -euo pipefail
+          if ! docker buildx imagetools inspect "${IMAGE}:${PREV}" >/dev/null 2>&1; then
+            echo "${IMAGE}:${PREV} is not published: falling back to a full rebuild."
+            echo "done=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          docker buildx imagetools create --tag "${IMAGE}:${TAG}" --tag "${IMAGE}:latest" "${IMAGE}:${PREV}"
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
+          echo "done=true" >> "$GITHUB_OUTPUT"
+
       - name: Build engine image
-        if: steps.meta.outputs.skip != 'true'
+        if: steps.meta.outputs.skip != 'true' && steps.retag.outputs.done != 'true'
         run: docker build -t graphhopper-engine graphhopper
 
       - name: Download OSM extract and verify its MD5
-        if: steps.meta.outputs.skip != 'true'
+        if: steps.meta.outputs.skip != 'true' && steps.retag.outputs.done != 'true'
         id: osm
         shell: bash
         run: |
@@ -80,14 +130,14 @@ jobs:
           echo "date=${DATE}" >> "$GITHUB_OUTPUT"
 
       - name: Cache SRTM elevation tiles
-        if: steps.meta.outputs.skip != 'true'
+        if: steps.meta.outputs.skip != 'true' && steps.retag.outputs.done != 'true'
         uses: actions/cache@v6
         with:
           path: work/srtm_cache
           key: srtm-${{ env.OSM_EXTRACT }}
 
       - name: Import the graph
-        if: steps.meta.outputs.skip != 'true'
+        if: steps.meta.outputs.skip != 'true' && steps.retag.outputs.done != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -105,7 +155,7 @@ jobs:
           rm -rf work/graph/gh.lock
 
       - name: Build image with the graph
-        if: steps.meta.outputs.skip != 'true'
+        if: steps.meta.outputs.skip != 'true' && steps.retag.outputs.done != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -126,7 +176,7 @@ jobs:
             work
 
       - name: Smoke test (no mount, no OSM file, no import)
-        if: steps.meta.outputs.skip != 'true'
+        if: steps.meta.outputs.skip != 'true' && steps.retag.outputs.done != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -141,11 +191,11 @@ jobs:
         # The image has no .osm.pbf: if this passes, the graph really comes from the image.
 
       - name: Smoke test logs
-        if: always() && steps.meta.outputs.skip != 'true'
+        if: always() && steps.meta.outputs.skip != 'true' && steps.retag.outputs.done != 'true'
         run: docker logs gh-smoke || true
 
       - name: Push image
-        if: steps.meta.outputs.skip != 'true'
+        if: steps.meta.outputs.skip != 'true' && steps.retag.outputs.done != 'true'
         run: |
           docker push "${IMAGE}:${{ steps.meta.outputs.version }}"
           docker push "${IMAGE}:latest"
